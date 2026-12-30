@@ -76,6 +76,8 @@ svg.chart text{fill:var(--mut);font-size:11px}
 @media (prefers-reduced-motion:reduce){#cerdo svg.pig{animation:none}#cerdo i{display:none}}
 .vista{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:12px}
 .vista button[aria-pressed="true"]{background:var(--acc);color:var(--on);border-color:var(--acc)}
+#nube{margin-top:10px}
+#nube form{display:grid;gap:8px}
 </style>
 </head>
 <body>
@@ -84,6 +86,7 @@ svg.chart text{fill:var(--mut);font-size:11px}
   <div class="row"><h1>Mis cuentas</h1><button id="prev" aria-label="Mes anterior">‹</button><input type="month" id="mes" aria-label="Mes"><button id="next" aria-label="Mes siguiente">›</button><button id="save" class="pri" disabled>Guardar</button></div>
   <div id="estado" role="status">Cargando tus datos…</div>
 </header>
+<div id="nube"></div>
 <div class="vista" id="vista"><button data-v="all">🌍 Global</button><button data-v="t">💳 Tarjeta</button><button data-v="e">💶 Efectivo</button></div>
 <section class="hero"><span class="mut">Te queda este mes</span><b id="saldo">0,00 €</b><span class="mut" id="diario"></span><div class="mut" id="reparto"></div>
   <div class="tres"><div style="border-color:var(--acc)"><span>Ingresos</span><strong id="tIng"></strong></div><div style="border-color:var(--d)"><span>Gastos</span><strong id="tGas"></strong></div><div style="border-color:var(--n)"><span>Ahorrado</span><strong id="tAho"></strong></div></div>
@@ -123,8 +126,8 @@ async function save(){
   const keys=[...dirty];dirty.clear();
   try{
     if(db){for(const k of keys){const v=k==="config"?D.config:D.meses[k.slice(2)];await db.doc(base+"/"+k).set(JSON.parse(JSON.stringify(v)))}}
-    else if(!lsSet(D))throw new Error("local");
-    if(!dirty.size)estado(db?"Guardado en tu cuenta ✓":"Guardado solo en este navegador ✓");
+    else{if(!lsSet(D))throw new Error("local");sync()}
+    if(!dirty.size)estado(db?"Guardado en tu cuenta ✓":"Guardado en este dispositivo ✓");
   }catch(e){keys.forEach(k=>dirty.add(k));estado("No se ha podido guardar. Pulsa Guardar otra vez o descarga una copia en Ajustes.",true)}
   saving=false;$("save").disabled=!dirty.size;
 }
@@ -306,6 +309,83 @@ async function restore(file){
   catch{estado("Ese archivo no es una copia de Mis cuentas",true)}
 }
 
+/* Sincronización con Supabase. La clave publicable puede ir a la vista: los datos los protege la contraseña y la regla RLS. */
+const SB="https://mimudfcpoonwnvstyjhq.supabase.co", SBK="sb_publishable_MyfOOdrdlRq2ZayIDO8T2g_E3ovvac-";
+const SES=LS+".ses", BASE=LS+".base";
+const read=k=>{try{return JSON.parse(localStorage.getItem(k))}catch{return null}};
+const write=(k,v)=>{try{v===null?localStorage.removeItem(k):localStorage.setItem(k,JSON.stringify(v))}catch{}};
+let ses=read(SES), syncing=false, again=false;
+const stable=v=>Array.isArray(v)?"["+v.map(stable).join(",")+"]":v&&typeof v==="object"?"{"+Object.keys(v).filter(k=>v[k]!==undefined).sort().map(k=>JSON.stringify(k)+":"+stable(v[k])).join(",")+"}":JSON.stringify(v);
+/* Cada apunte es una fila propia, así dos dispositivos no se pisan */
+function flat(){
+  const f={};if(stable(D.config)!==stable(defecto()))f.config=D.config;
+  for(const [k,m] of Object.entries(D.meses)){if(m.objetivo||m.nota)f["mm-"+k]={objetivo:m.objetivo||0,nota:m.nota||""};for(const x of m.movs)f["t-"+x.id]={...x,mes:k}}
+  return f;
+}
+function apply(clave,v){
+  if(clave==="config"){D.config=v.borrado?defecto():v;return}
+  if(clave.startsWith("mm-")){const k=clave.slice(3),m=D.meses[k]||(D.meses[k]={movs:[],objetivo:0,nota:""});m.objetivo=v.objetivo||0;m.nota=v.nota||"";return}
+  const id=clave.slice(2);for(const m of Object.values(D.meses))m.movs=m.movs.filter(x=>x.id!==id);
+  if(!v.borrado){const {mes:k,...x}=v;(D.meses[k]||(D.meses[k]={movs:[],objetivo:0,nota:""})).movs.push(x)}
+}
+async function auth(grant,body){
+  const r=await fetch(`${SB}/auth/v1/token?grant_type=${grant}`,{method:"POST",headers:{apikey:SBK,"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const j=await r.json();if(!r.ok){const e=new Error(j.error_description||j.msg||"error");e.status=r.status;throw e}
+  ses={access:j.access_token,refresh:j.refresh_token,exp:Date.now()+j.expires_in*1000,uid:j.user.id,email:j.user.email};write(SES,ses);
+}
+async function api(path,opt={}){
+  if(Date.now()>ses.exp-60000)await auth("refresh_token",{refresh_token:ses.refresh});
+  const r=await fetch(`${SB}/rest/v1/${path}`,{...opt,headers:{apikey:SBK,Authorization:"Bearer "+ses.access,"Content-Type":"application/json",...opt.headers}});
+  if(!r.ok){const e=new Error("api");e.status=r.status;throw e}
+  return r;
+}
+function nube(msg,bad){
+  if(window.claude)return;
+  const m=msg?`<p class="${bad?"bad":"mut"}">${esc(msg)}</p>`:"";
+  $("nube").innerHTML=ses?`<div class="row"><span class="${bad?"bad":"mut"}">☁️ ${esc(msg||ses.email)}</span><button class="small" id="bSync">Sincronizar</button><button class="small" id="bOut">Salir</button></div>`
+  :`<div class="card"><h2>☁️ Sincronizar móvil y PC</h2><form id="fIn"><input type="email" name="email" required autocomplete="username" placeholder="Correo" aria-label="Correo"><input type="password" name="password" required autocomplete="current-password" placeholder="Contraseña" aria-label="Contraseña"><button class="pri">Conectar</button></form>${m}</div>`;
+}
+async function sync(){
+  if(!ses||!ready||window.claude)return;
+  if(syncing){again=true;return}
+  syncing=true;
+  try{
+    const rows=[];for(let o=0;;o+=1000){const part=await (await api(`datos?select=clave,valor&order=clave&limit=1000&offset=${o}`)).json();rows.push(...part);if(part.length<1000)break}
+    if(!ses)return;
+    let b=read(BASE);if(!b||b.uid!==ses.uid)b={uid:ses.uid,k:{}};
+    const local=flat();let changed=false;
+    for(const {clave,valor} of rows){
+      const mine=local[clave]===undefined?undefined:stable(local[clave]), last=b.k[clave], theirs=valor.borrado?undefined:stable(valor);
+      if(last!==undefined&&mine!==last)continue; /* cambio local pendiente: gana */
+      if(mine!==theirs){apply(clave,valor);changed=true}
+      if(theirs===undefined)delete b.k[clave];else b.k[clave]=theirs;
+    }
+    if(changed){lsSet(D);const a=document.activeElement;if(a&&$("panel").contains(a)&&/INPUT|TEXTAREA|SELECT/.test(a.tagName))head();else render()}
+    write(BASE,b);
+    const now=flat(), up=[];
+    for(const k in now)if(stable(now[k])!==b.k[k])up.push({user_id:ses.uid,clave:k,valor:now[k]});
+    for(const k in b.k)if(!(k in now))up.push({user_id:ses.uid,clave:k,valor:{borrado:true}});
+    if(up.length){
+      await api("datos?on_conflict=user_id,clave",{method:"POST",headers:{Prefer:"resolution=merge-duplicates,return=minimal"},body:JSON.stringify(up)});
+      for(const r of up){if(r.valor.borrado)delete b.k[r.clave];else b.k[r.clave]=stable(r.valor)}
+      write(BASE,b);
+    }
+    nube("Sincronizado a las "+new Date().toLocaleTimeString("es-ES",{hour:"2-digit",minute:"2-digit"}));
+  }catch(e){
+    if(ses&&(e.status===400||e.status===401)){ses=null;write(SES,null);nube("La sesión ha caducado. Vuelve a entrar.",true)}
+    else nube(e.status?`Error al sincronizar (${e.status}). Revisa la tabla en Supabase.`:"Sin conexión. Tus apuntes quedan en este dispositivo y se subirán después.",true);
+  }finally{syncing=false;if(again){again=false;sync()}}
+}
+$("nube").addEventListener("submit",async e=>{
+  e.preventDefault();const v=Object.fromEntries(new FormData(e.target));nube("Conectando…");
+  try{await auth("password",v);nube("Sincronizando…");await sync()}
+  catch(err){nube(err.status?"No se ha podido entrar. Revisa el correo y la contraseña.":"No hay conexión con Supabase.",true)}
+});
+$("nube").addEventListener("click",e=>{if(e.target.id==="bSync")sync();if(e.target.id==="bOut"){ses=null;write(SES,null);nube()}});
+window.addEventListener("online",()=>sync());
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)sync()});
+setInterval(()=>{if(!document.hidden)sync()},30000);
+
 async function init(){
   render();
   const slow=setTimeout(()=>estado("Está tardando en cargar. Si no avanza, vuelve a abrir la página.",true),10000);
@@ -316,10 +396,10 @@ async function init(){
       const snap=await db.collection(base).get();
       snap.docs.forEach(d=>{const v=JSON.parse(JSON.stringify(d.data()));if(d.id==="config")D.config=v;else if(d.id.startsWith("m-"))D.meses[d.id.slice(2)]=v});
       estado(snap.docs.length?"Tus datos están al día":"Todo listo. Apunta algo y pulsa Guardar.");
-    }else{const l=lsGet();if(valid(l))D=l;estado("Modo local: se guarda solo en este navegador.")}
+    }else{const l=lsGet();if(valid(l))D=l;estado("Se guarda en este dispositivo.")}
     ready=true;
   }catch{estado("No se han podido cargar tus datos. Vuelve a abrir la página antes de apuntar nada.",true)}
-  clearTimeout(slow);render();
+  clearTimeout(slow);render();nube();sync();
 }
 init();
 })();
